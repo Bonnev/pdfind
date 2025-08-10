@@ -4,7 +4,7 @@
   "description": "Search for text in a large database of documents.",
   "main": "index.js",
   "scripts": {
-    "test": "yarn run test"
+	"start": "node index.js"
   },
   "author": "Piggov",
   "license": "MIT",
