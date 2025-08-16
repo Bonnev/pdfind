@@ -1,7 +1,10 @@
 const fs = require('fs');
 const path = require('path');
-const { extractWithPdfjs } = require('./pdfTools');
 const Database = require('better-sqlite3');
+const { Worker } = require('worker_threads');
+
+// Number of workers for each type (adjust based on CPU cores)
+const WORKER_COUNT = Math.max(1, Math.floor(require('os').cpus().length / 2));
 
 // Initialize SQLite database
 const db = new Database('index.db');
@@ -46,18 +49,78 @@ function tokenize(text) {
 }
 
 /**
+ * Worker Pool class to manage a group of workers of the same type
+ */
+class WorkerPool {
+  constructor(size, type) {
+    this.workers = [];
+    this.jobQueues = [];
+    this.resolvers = [];
+    for (let i = 0; i < size; i++) {
+      const worker = new Worker('./worker.js', { workerData: { type } });
+      this.workers.push(worker);
+      this.jobQueues[i] = [];
+      this.resolvers[i] = [];
+      worker.on('message', (result) => {
+        const resolver = this.resolvers[i].shift();
+        if (resolver) {
+          if (result.type === 'error') {
+            resolver.reject(new Error(result.error));
+          } else {
+            resolver.resolve(result);
+          }
+        }
+        // Process next job in queue
+        this._processNext(i);
+      });
+    }
+  }
+
+  processJob(job) {
+    // Find the least busy worker
+    let minQueue = 0;
+    for (let i = 1; i < this.jobQueues.length; i++) {
+      if (this.jobQueues[i].length < this.jobQueues[minQueue].length) {
+        minQueue = i;
+      }
+    }
+    return new Promise((resolve, reject) => {
+      this.jobQueues[minQueue].push(job);
+      this.resolvers[minQueue].push({ resolve, reject });
+      if (this.jobQueues[minQueue].length === 1) {
+        this._processNext(minQueue);
+      }
+    });
+  }
+
+  _processNext(workerIdx) {
+    if (this.jobQueues[workerIdx].length === 0) return;
+    const job = this.jobQueues[workerIdx][0];
+    this.workers[workerIdx].postMessage(job);
+    this.jobQueues[workerIdx].shift();
+  }
+
+  terminate() {
+    return Promise.all(this.workers.map(worker => worker.terminate()));
+  }
+}
+
+// Create worker pools
+const extractorPool = new WorkerPool(WORKER_COUNT, 'extractor');
+const tokenizerPool = new WorkerPool(WORKER_COUNT, 'tokenizer');
+
+/**
  * Adds a document and its pages to the database and FTS index.
  * @param {string} docPath - Path to the document
- * @param {string[]} pagesArray - Array of page texts
+ * @param {string[]} tokenizedPages - Array of tokenized page texts
  */
-const addDocument = db.transaction((docPath, pagesArray) => {
+const addDocument = db.transaction((docPath, tokenizedPages) => {
   const filename = path.basename(docPath);
   insertDocStmt.run(docPath, filename);
   const docId = getDocIdStmt.get(docPath).id;
 
-  for (let i = 0; i < pagesArray.length; i++) {
-    const pageText = pagesArray[i];
-    const tokens = tokenize(pageText);
+  for (let i = 0; i < tokenizedPages.length; i++) {
+    const tokens = tokenizedPages[i];
     insertFtsStmt.run(tokens, docId, i + 1);
   }
 });
@@ -112,36 +175,68 @@ function isIndexed(relPath) {
 }
 
 /**
+ * Process a single PDF file through the worker pipeline
+ * @param {string} absPath - Absolute path to PDF file
+ * @param {string} relPath - Relative path for storage
+ */
+async function processPdfFile(absPath, relPath) {
+  try {
+    // Step 1: Extract PDF text using extractor worker
+    const extractResult = await extractorPool.processJob({ filePath: absPath });
+    if (!extractResult.pages || extractResult.pages.length === 0) {
+      throw new Error('No pages extracted');
+    }
+
+    // Step 2: Tokenize extracted text using tokenizer worker
+    const tokenizeResult = await tokenizerPool.processJob({ 
+      filePath: relPath,
+      pages: extractResult.pages 
+    });
+
+    // Step 3: Add to database
+    addDocument(relPath, tokenizeResult.tokenizedPages);
+    console.log(`Successfully indexed: ${relPath}`);
+  } catch (err) {
+    console.error(`Failed to process ${relPath}:`, err.message);
+  }
+}
+
+/**
  * Indexes all PDF files found in a folder (recursively), skipping already indexed files.
+ * Uses worker threads for parallel processing.
  * @param {string} currentDir - Directory to search for PDFs
  * @param {string} rootDir - Root directory for relative path calculation
  */
 async function indexFolder(currentDir, rootDir) {
   const pdfFiles = findPdfFiles(currentDir);
+  const tasks = [];
+
   for (const absPath of pdfFiles) {
     const relPath = path.relative(rootDir, absPath);
     if (isIndexed(relPath)) {
       console.log(`Skipping already indexed: ${relPath}`);
       continue;
     }
-    console.log(`Indexing: ${relPath}`);
-    try {
-      const pagesArray = await extractWithPdfjs(absPath);
-      addDocument(relPath, pagesArray);
-    } catch (err) {
-      console.error(`Failed to index ${relPath}:`, err.message);
-    }
+    console.log(`Queueing: ${relPath}`);
+    tasks.push(processPdfFile(absPath, relPath));
   }
+
+  // Process all files in parallel, but with controlled concurrency through worker pools
+  await Promise.all(tasks);
+  
+  // Cleanup workers after indexing is complete
+  await extractorPool.terminate();
+  await tokenizerPool.terminate();
 }
 
 // --- Usage Example ---
 (async function demo() {
   // Index all PDFs in the given folder recursively
   const rootDir = 'D:\\Books\\Categorized';
-  const currentDir = 'D:\\Books\\Categorized\\Computing\\Docker';
+  const currentDir = 'D:\\Books\\Categorized\\Computing\\Database SQL';
   await indexFolder(currentDir, rootDir);
 
   // Search for phrase "create table"
-  const results = search('"create table"');
+  const results = search('scan method');
   console.log(results);
 })();

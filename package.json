@@ -4,12 +4,13 @@
   "description": "Search for text in a large database of documents.",
   "main": "index.js",
   "scripts": {
-	"start": "node index.js"
+    "start": "node index.js"
   },
   "author": "Piggov",
   "license": "MIT",
   "dependencies": {
     "better-sqlite3": "^12.2.0",
+    "os": "^0.1.2",
     "pdfjs-dist": "^5.4.54"
   },
   "packageManager": "yarn@1.22.22+sha1.ac34549e6aa8e7ead463a7407e1c7390f61a6610"
